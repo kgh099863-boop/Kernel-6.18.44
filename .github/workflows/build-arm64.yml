@@ -1,3 +1,4 @@
+
 name: Build Android GKI 6.18.21 ARM64
 
 on:
@@ -7,144 +8,316 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-gki:
+    name: Build GKI ARM64
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
+      # 1. Install host dependencies
       - name: Install dependencies
+        shell: bash
         run: |
           sudo apt-get update
+
           sudo apt-get install -y \
             git curl python3 \
-            repo zip unzip \
             build-essential \
             bc bison flex \
             libssl-dev libelf-dev \
-            dwarves rsync
+            libncurses-dev \
+            dwarves rsync \
+            zip unzip zstd \
+            file
 
-      - name: Install repo
+      # 2. Install Android Repo
+      - name: Install Repo
+        shell: bash
         run: |
           mkdir -p "$HOME/bin"
-          curl -sSL \
+
+          curl -fL \
             https://storage.googleapis.com/git-repo-downloads/repo \
             -o "$HOME/bin/repo"
+
           chmod +x "$HOME/bin/repo"
+
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      - name: Download Kernel 6.18.21
+      # 3. Verify manifest branch
+      - name: Verify Manifest Branch
+        shell: bash
         run: |
-          mkdir kernel
+          git ls-remote --exit-code \
+            https://android.googlesource.com/kernel/manifest \
+            refs/heads/common-android17-6.18-2026-06
+
+      # 4. Download Android Kernel
+      - name: Download Kernel Source
+        shell: bash
+        run: |
+          mkdir -p kernel
           cd kernel
 
           repo init \
             -u https://android.googlesource.com/kernel/manifest \
-            -b android17-6.18-2026-06 \
+            -b common-android17-6.18-2026-06 \
             --depth=1
 
-          repo sync -c -j2 --no-tags
+          repo sync \
+            -c \
+            -j2 \
+            --no-tags
 
-      - name: Build GKI ARM64
+      # 5. Verify kernel version
+      - name: Verify Kernel Version
+        shell: bash
+        run: |
+          cd kernel/common
+
+          VERSION=$(sed -n 's/^VERSION = //p' Makefile)
+          PATCHLEVEL=$(sed -n 's/^PATCHLEVEL = //p' Makefile)
+          SUBLEVEL=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+
+          echo "Kernel: $VERSION.$PATCHLEVEL.$SUBLEVEL"
+
+          test "$VERSION.$PATCHLEVEL.$SUBLEVEL" = "6.18.21"
+
+      # 6. Save manifest revision
+      - name: Save Source Manifest
+        shell: bash
+        run: |
+          mkdir -p out/metadata
+
+          cd kernel
+
+          repo manifest -r \
+            -o "$GITHUB_WORKSPACE/out/metadata/manifest.xml"
+
+      # 7. Build GKI ARM64
+      - name: Build GKI
+        shell: bash
         run: |
           cd kernel
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
 
           tools/bazel run \
             --jobs=2 \
             //common:kernel_aarch64_dist \
-            -- --destdir="$GITHUB_WORKSPACE/dist"
+            -- \
+            --destdir="$GITHUB_WORKSPACE/dist"
 
-      - name: Separate Kernel
+      # 8. Verify build outputs
+      - name: Verify Build Outputs
+        shell: bash
         run: |
-          mkdir -p output/kernel
-          mkdir -p output/modules
-          mkdir -p output/module-support
-          mkdir -p output/headers
-          mkdir -p output/full-dist
+          echo "=== DIST FILES ==="
+          find dist -type f
 
-          cp -a dist/. output/full-dist/
-
+          echo "=== KERNEL ==="
           find dist -type f \
-            \( -name 'Image' \
-            -o -name 'Image.gz' \
-            -o -name 'boot.img' \
-            -o -name 'boot-*.img' \
-            -o -name 'vmlinux' \) \
-            -exec cp -t output/kernel {} +
+            \( -name Image \
+            -o -name 'Image.*' \
+            -o -name 'boot*.img' \
+            -o -name vmlinux \)
 
-      - name: Separate Kernel Modules
+          echo "=== MODULES ==="
+          find dist -type f -name '*.ko'
+
+          MODULE_COUNT=$(find dist -type f -name '*.ko' | wc -l)
+
+          echo "Module count: $MODULE_COUNT"
+
+          test "$MODULE_COUNT" -gt 0
+
+          KERNEL_COUNT=$(find dist -type f \
+            \( -name Image \
+            -o -name 'Image.*' \
+            -o -name 'boot*.img' \
+            -o -name vmlinux \) | wc -l)
+
+          test "$KERNEL_COUNT" -gt 0
+
+      # 9. Prepare output folders
+      - name: Prepare Output
+        shell: bash
+        run: |
+          mkdir -p out/packages/kernel
+          mkdir -p out/packages/modules
+          mkdir -p out/packages/module-support
+          mkdir -p out/packages/headers
+          mkdir -p out/packages/full-dist
+
+          cp -a dist/. out/packages/full-dist/
+
+      # 10. Separate Kernel Images
+      - name: Extract Kernel
+        shell: bash
+        run: |
+          find dist -type f \
+            \( -name Image \
+            -o -name 'Image.*' \
+            -o -name 'boot*.img' \
+            -o -name vmlinux \
+            -o -name System.map \
+            \) -print0 |
+          while IFS= read -r -d '' file; do
+            cp --parents "$file" out/packages/kernel/
+          done
+
+      # 11. Separate all built modules
+      - name: Extract Kernel Modules
+        shell: bash
         run: |
           find dist -type f -name '*.ko' -print0 |
           while IFS= read -r -d '' file; do
-            mkdir -p "output/modules/$(dirname "$file")"
-            cp "$file" "output/modules/$file"
+            relative="${file#dist/}"
+
+            mkdir -p \
+              "out/packages/modules/$(dirname "$relative")"
+
+            cp "$file" \
+              "out/packages/modules/$relative"
           done
 
-      - name: Separate Module Metadata
+      # 12. Extract module metadata
+      - name: Extract Module Metadata
+        shell: bash
         run: |
           find dist -type f \
-            \( -name 'Module.symvers' \
-            -o -name 'modules.order' \
-            -o -name 'modules.builtin' \
-            -o -name 'modules.builtin.modinfo' \
-            -o -name 'modules.builtin.ranges' \
-            -o -name 'modules.alias' \
-            -o -name 'modules.dep' \
-            -o -name 'modules.softdep' \
-            -o -name 'modules.symbols' \) \
-            -print0 |
+            \( -name Module.symvers \
+            -o -name modules.order \
+            -o -name modules.builtin \
+            -o -name modules.builtin.modinfo \
+            -o -name modules.builtin.ranges \
+            -o -name modules.alias \
+            -o -name modules.alias.bin \
+            -o -name modules.dep \
+            -o -name modules.dep.bin \
+            -o -name modules.softdep \
+            -o -name modules.symbols \
+            -o -name modules.symbols.bin \
+            -o -name modules.load \
+            -o -name modules.blocklist \
+            -o -name modules.options \
+            \) -print0 |
           while IFS= read -r -d '' file; do
-            mkdir -p "output/module-support/$(dirname "$file")"
-            cp "$file" "output/module-support/$file"
+            cp --parents "$file" \
+              out/packages/module-support/
           done
 
-      - name: Separate Headers
+          find dist -type f -name '*.config' -print0 |
+          while IFS= read -r -d '' file; do
+            cp --parents "$file" \
+              out/packages/module-support/
+          done
+
+          cat > out/packages/module-support/README.txt <<'EOF'
+          Android GKI 6.18.21 ARM64
+          Module support files
+
+          Contains available:
+          Module.symvers
+          modules.order
+          modules.builtin
+          modules.dep
+          modules.alias
+          modules.load
+          Kernel configuration files
+
+          These files are copied from the Kleaf distribution.
+          EOF
+
+      # 13. Extract headers archives when available
+      - name: Extract Headers
+        shell: bash
         run: |
           find dist -type f \
-            \( -iname '*header*.tar.gz' \
+            \( -iname '*headers*.tar.gz' \
             -o -iname '*headers*.tar.xz' \
-            -o -name 'Module.symvers' \) \
-            -exec cp -t output/headers {} + || true
+            -o -iname '*headers*.tar.zst' \
+            -o -iname 'kernel-headers*' \
+            \) -print0 |
+          while IFS= read -r -d '' file; do
+            cp --parents "$file" \
+              out/packages/headers/
+          done
 
-      - name: Create Archives
+          cat > out/packages/headers/README.txt <<'EOF'
+          Android GKI ARM64 6.18.21
+
+          Header archives are included if generated
+          by the selected Kleaf distribution target.
+
+          Check the full-dist artifact for all
+          original distribution files.
+          EOF
+
+      # 14. Save build information
+      - name: Save Build Information
+        shell: bash
         run: |
-          cd output
+          cat > out/metadata/build-info.txt <<'EOF'
+          Android Generic Kernel Image
+          Android Version: 17
+          Kernel Version: 6.18.21
+          Architecture: ARM64
+          Manifest Branch: common-android17-6.18-2026-06
+          Build System: Kleaf / Bazel
+          Build Target: //common:kernel_aarch64_dist
+          EOF
 
-          zip -qr ../GKI-Kernel.zip kernel
-          zip -qr ../GKI-Modules.zip modules
-          zip -qr ../GKI-Module-Support.zip module-support
-          zip -qr ../GKI-Headers.zip headers
-          zip -qr ../GKI-Full-Dist.zip full-dist
-
+      # 15. Upload Kernel
       - name: Upload Kernel
         uses: actions/upload-artifact@v4
         with:
-          name: GKI-Kernel-6.18.21
-          path: GKI-Kernel.zip
+          name: GKI-Kernel-6.18.21-ARM64
+          path: out/packages/kernel/
           if-no-files-found: error
+          retention-days: 14
 
+      # 16. Upload Modules
       - name: Upload Modules
         uses: actions/upload-artifact@v4
         with:
-          name: GKI-Modules-6.18.21
-          path: GKI-Modules.zip
+          name: GKI-Modules-6.18.21-ARM64
+          path: out/packages/modules/
           if-no-files-found: error
+          retention-days: 14
 
+      # 17. Upload Module Support
       - name: Upload Module Support
         uses: actions/upload-artifact@v4
         with:
           name: GKI-Module-Support-6.18.21
-          path: GKI-Module-Support.zip
+          path: out/packages/module-support/
           if-no-files-found: error
+          retention-days: 14
 
+      # 18. Upload Headers
       - name: Upload Headers
         uses: actions/upload-artifact@v4
         with:
           name: GKI-Headers-6.18.21
-          path: GKI-Headers.zip
+          path: out/packages/headers/
+          if-no-files-found: error
+          retention-days: 14
 
-      - name: Upload Full Dist
+      # 19. Upload Full Distribution
+      - name: Upload Full Distribution
         uses: actions/upload-artifact@v4
         with:
           name: GKI-Full-Dist-6.18.21
-          path: GKI-Full-Dist.zip
+          path: out/packages/full-dist/
           if-no-files-found: error
+          retention-days: 14
+
+      # 20. Upload Build Metadata
+      - name: Upload Build Metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: GKI-Build-Metadata-6.18.21
+          path: out/metadata/
+          if-no-files-found: error
+          retention-days: 14
